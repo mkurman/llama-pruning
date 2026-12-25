@@ -30,6 +30,11 @@ from src.method.moe_prune import (
     prune_moe_model_inplace,
     select_experts_to_keep,
 )
+from src.method.moe_reconstruct import (
+    apply_reconstructed_w2_inplace,
+    reconstruct_inkling_streaming,
+    reconstruct_moe_experts_inmemory,
+)
 from src.method.moe_safetensors import slice_moe_safetensors_checkpoint
 
 
@@ -170,6 +175,10 @@ def parse_args():
     p.add_argument("--strip_vision", action="store_true", help="Drop model.visual.* tensors when slicing safetensors")
     p.add_argument("--strip_vision_config", action="store_true", help="Also remove vision_config from config.json")
     p.add_argument("--inplace_save", action="store_true", help="Save via HF model.save_pretrained instead of lossless safetensors slicing")
+    p.add_argument("--reconstruct", action="store_true", help="Apply closed-form MoE Ridge reconstruction to surviving experts' w2 weights during pruning")
+    p.add_argument("--reconstruct_samples", type=int, default=64, help="Calibration sequences used for closed-form MoE Ridge reconstruction")
+    p.add_argument("--reconstruct_rho_max", type=float, default=0.25, help="Max relative Frobenius shift ||dW||_F / ||W||_F per expert")
+    p.add_argument("--reconstruct_min_tokens", type=int, default=32, help="Minimum routed train tokens required to update an expert")
     return p.parse_args()
 
 
@@ -238,12 +247,75 @@ def main():
     if args.inplace_save:
         if model is None:
             raise ValueError("--inplace_save cannot be combined with --load_stats")
+        recon_res = None
+        if args.reconstruct:
+            recon_res = reconstruct_moe_experts_inmemory(
+                model=model,
+                dataloader=batches[: args.reconstruct_samples],
+                keep_indices=keep_indices,
+                moe_layers=moe_layers,
+                min_tokens=args.reconstruct_min_tokens,
+                rho_max=args.reconstruct_rho_max,
+                show_progress=True,
+            )
         prune_moe_model_inplace(model, keep_indices, moe_layers)
+        if recon_res is not None:
+            apply_reconstructed_w2_inplace(model, recon_res.w2_bf16_by_layer, moe_layers)
         model.save_pretrained(args.output_dir)
         AutoTokenizer.from_pretrained(args.model, trust_remote_code=True).save_pretrained(args.output_dir)
         print(f"Saved pruned BF16 model to {args.output_dir}")
     else:
         src_dir = args.model if Path(args.model).is_dir() else snapshot_download(args.model, local_files_only=True)
+        tensor_overrides = None
+        recon_reports = None
+        if args.reconstruct:
+            src_cfg = json.loads((Path(src_dir) / "config.json").read_text(encoding="utf-8"))
+            model_type = str(src_cfg.get("model_type", "")).lower()
+            tokenizer = AutoTokenizer.from_pretrained(src_dir, trust_remote_code=True)
+            recon_batches = build_calibration_batches(
+                tokenizer=tokenizer,
+                dataset_name=args.dataset,
+                split=args.split,
+                num_samples=args.reconstruct_samples,
+                max_length=args.max_length,
+                seed=args.seed,
+            )
+            if "inkling2_loop" in model_type:
+                print(
+                    f"Running streaming Inkling2Loop MoE Ridge reconstruction "
+                    f"({len(recon_batches)} seqs, max_length={args.max_length})..."
+                )
+                recon_res = reconstruct_inkling_streaming(
+                    src_dir=src_dir,
+                    batches=recon_batches,
+                    keep_indices=keep_indices,
+                    min_tokens=args.reconstruct_min_tokens,
+                    rho_max=args.reconstruct_rho_max,
+                    show_progress=True,
+                )
+                tensor_overrides = recon_res.tensor_overrides
+                recon_reports = recon_res.reports
+            else:
+                if model is None:
+                    raise ValueError(
+                        "--reconstruct with --load_stats on non-Inkling checkpoints requires loading the model "
+                        "(omit --load_stats or use an Inkling2Loop checkpoint)."
+                    )
+                recon_res = reconstruct_moe_experts_inmemory(
+                    model=model,
+                    dataloader=recon_batches,
+                    keep_indices=keep_indices,
+                    moe_layers=moe_layers,
+                    min_tokens=args.reconstruct_min_tokens,
+                    rho_max=args.reconstruct_rho_max,
+                    show_progress=True,
+                )
+                recon_reports = recon_res.reports
+                # Map BF16/FP16 down_proj overrides for lossless safetensors writing if single-tensor experts
+                tensor_overrides = {}
+                for l_idx, w2_t in recon_res.w2_bf16_by_layer.items():
+                    tensor_overrides[f"model.layers.{l_idx}.mlp.experts.down_proj"] = w2_t
+
         report = slice_moe_safetensors_checkpoint(
             src_dir=src_dir,
             dst_dir=args.output_dir,
@@ -251,27 +323,44 @@ def main():
             orig_num_experts=first.num_experts,
             strip_vision=args.strip_vision,
             strip_vision_config=args.strip_vision_config,
+            tensor_overrides=tensor_overrides,
         )
+        summary_data = {
+            "model": args.model,
+            "metric": args.metric,
+            "orig_num_experts": report.orig_num_experts,
+            "kept_num_experts": report.kept_num_experts,
+            "strip_vision": args.strip_vision,
+            "reconstruct": bool(args.reconstruct),
+            "orig_gb": round(report.orig_bytes / 1e9, 3),
+            "new_gb": round(report.new_bytes / 1e9, 3),
+            "saved_gb": round(report.saved_bytes / 1e9, 3),
+            "tensors_sliced": report.tensors_sliced,
+            "tensors_dropped": report.tensors_dropped,
+        }
+        if recon_reports:
+            summary_data["reconstruct_summary"] = {
+                "mean_mse_reduction_pct": round(
+                    sum(r.mse_reduction_pct for r in recon_reports) / len(recon_reports), 3
+                ),
+                "total_accepted_experts": sum(r.accepted_experts for r in recon_reports),
+                "total_kept_experts": sum(r.kept_experts for r in recon_reports),
+                "per_layer": [
+                    {
+                        "layer": r.layer_idx,
+                        "quant": r.quant_mode,
+                        "accepted": r.accepted_experts,
+                        "damping": r.best_damping,
+                        "alpha": round(r.best_alpha, 4),
+                        "rel_err_before": round(r.val_rel_err_before, 4),
+                        "rel_err_after": round(r.val_rel_err_after, 4),
+                        "mse_reduction_pct": round(r.mse_reduction_pct, 2),
+                    }
+                    for r in recon_reports
+                ],
+            }
         summary_path = Path(args.output_dir) / "moe_prune_summary.json"
-        summary_path.write_text(
-            json.dumps(
-                {
-                    "model": args.model,
-                    "metric": args.metric,
-                    "orig_num_experts": report.orig_num_experts,
-                    "kept_num_experts": report.kept_num_experts,
-                    "strip_vision": args.strip_vision,
-                    "orig_gb": round(report.orig_bytes / 1e9, 3),
-                    "new_gb": round(report.new_bytes / 1e9, 3),
-                    "saved_gb": round(report.saved_bytes / 1e9, 3),
-                    "tensors_sliced": report.tensors_sliced,
-                    "tensors_dropped": report.tensors_dropped,
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        summary_path.write_text(json.dumps(summary_data, indent=2) + "\n", encoding="utf-8")
         print(
             f"Lossless slice complete -> {args.output_dir}: "
             f"{report.orig_bytes/1e9:.2f} GB -> {report.new_bytes/1e9:.2f} GB "

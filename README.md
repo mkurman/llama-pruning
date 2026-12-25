@@ -193,6 +193,7 @@ Add `--strip_vision --strip_vision_config` to drop the vision encoder (`model.vi
 - `--kept_experts`, `--metric` (`reap`, `reap_l2`, `reap_hybrid`, `router_mass`, `frequency`).
 - `--dataset`, `--split`, `--num_samples`, `--max_length`, `--seed`.
 - `--max_gpu_mem`, `--max_cpu_mem`, `--strip_vision`, `--strip_vision_config`, `--inplace_save`.
+- `--reconstruct` *(opt-in experimental, OFF by default)*, `--reconstruct_samples`, `--reconstruct_rho_max`, `--reconstruct_min_tokens`: closed-form MoE Ridge `w2` compensation with per-expert quantization-aware NVFP4/MXFP8 validation gating and `<8 GB` RAM layer-streaming for `Inkling2Loop`. Lowers in-domain calibration MSE & prose perplexity (`20.681 -> 20.410` on Inkling-2-Mini 80e), though on sparse MoEs calibrated on small single-domain sets pure lossless REAP slicing generalizes better to out-of-distribution agentic/tool-calling tasks.
 
 ## Running Tests
 
@@ -200,7 +201,7 @@ Add `--strip_vision --strip_vision_config` to drop the vision encoder (`model.vi
 PYTHONPATH=.:src .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Covers architecture auto-discovery, padding exclusion, OBS/Ridge reconstruction, SFT movement, 1D activation-Taylor, corpus evaluation, logit KD recovery, hybrid depth + width pruning, and MoE REAP + lossless NVFP4/MXFP8 safetensors slicing (`17` tests).
+Covers architecture auto-discovery, padding exclusion, OBS/Ridge reconstruction, SFT movement, 1D activation-Taylor, corpus evaluation, logit KD recovery, hybrid depth + width pruning, and MoE REAP + lossless NVFP4/MXFP8 safetensors slicing + closed-form MoE Ridge reconstruction (`19` tests).
 
 ## License
 

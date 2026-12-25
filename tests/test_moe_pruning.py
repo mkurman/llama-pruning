@@ -16,6 +16,15 @@ from src.method.moe_prune import (
     prune_moe_model_inplace,
     select_experts_to_keep,
 )
+from src.method.moe_reconstruct import (
+    apply_reconstructed_w2_inplace,
+    dequant_mxfp8,
+    dequant_nvfp4,
+    pack_mxfp8,
+    pack_nvfp4,
+    reconstruct_moe_experts_inmemory,
+    solve_moe_layer_ridge,
+)
 from src.method.moe_safetensors import slice_moe_safetensors_checkpoint
 
 
@@ -332,6 +341,127 @@ class TestMoEPruning(unittest.TestCase):
         self.assertEqual(len(model.model.layers[0].block_sparse_moe.experts), 4)
         out = model(batches[0]["input_ids"])
         self.assertEqual(tuple(out.logits.shape), (2, 5, 24))
+
+    def test_moe_ridge_reconstruction_reduces_pruning_error_inmemory(self):
+        import copy
+
+        torch.manual_seed(123)
+        model = TinyLoopedMoELM(vocab=32, hidden=16, inter=8, num_experts=8, top_k=2)
+        # Create correlated experts so surviving experts can absorb pruned experts' signal.
+        with torch.no_grad():
+            for layer in model.model.layers:
+                base_gu = torch.randn(2 * 8, 16) * 0.2
+                base_dn = torch.randn(16, 8) * 0.2
+                for e in range(8):
+                    layer.mlp.experts.gate_up_proj[e].copy_(base_gu + 0.08 * torch.randn_like(base_gu))
+                    layer.mlp.experts.down_proj[e].copy_(base_dn + 0.08 * torch.randn_like(base_dn))
+
+        batches = [{"input_ids": torch.randint(0, 32, (4, 16))} for _ in range(15)]
+        eval_ids = torch.randint(0, 32, (4, 16))
+        with torch.no_grad():
+            ref_logits = model(eval_ids).logits
+
+        moe_layers = find_moe_layers(model)
+        stats = collect_moe_expert_stats(model, batches, moe_layers, show_progress=False)
+        keep = select_experts_to_keep(stats, kept_experts=4, metric="reap", top_k=2)
+
+        # Clone 1: naive REAP pruning
+        m_naive = copy.deepcopy(model)
+        prune_moe_model_inplace(m_naive, keep)
+        with torch.no_grad():
+            naive_err = (m_naive(eval_ids).logits - ref_logits).pow(2).mean().item()
+
+        # Clone 2: REAP + Closed-form MoE Ridge reconstruction
+        m_ridge = copy.deepcopy(model)
+        res = reconstruct_moe_experts_inmemory(
+            m_ridge, batches, keep, min_tokens=8, rho_max=0.5, show_progress=False
+        )
+        prune_moe_model_inplace(m_ridge, keep)
+        apply_reconstructed_w2_inplace(m_ridge, res.w2_bf16_by_layer)
+        with torch.no_grad():
+            ridge_err = (m_ridge(eval_ids).logits - ref_logits).pow(2).mean().item()
+
+        self.assertEqual(len(res.reports), 3)
+        self.assertTrue(all(r.val_mse_after <= r.val_mse_before for r in res.reports))
+        self.assertLess(ridge_err, naive_err)
+
+    def test_quant_aware_nvfp4_and_mxfp8_gate_is_monotonic(self):
+        torch.manual_seed(42)
+        k, d_out, d_in = 4, 32, 32
+        orig_w2 = torch.randn(k, d_out, d_in, dtype=torch.bfloat16) * 0.1
+        true_dw = torch.randn(k, d_out, d_in, dtype=torch.float32) * 0.05
+
+        # Synthetic train & val activations
+        t_val = 64
+        h_mats = torch.zeros(k, d_in, d_in)
+        g_mats = torch.zeros(k, d_in, d_out)
+        counts = torch.full((k,), 128, dtype=torch.long)
+        val_a, val_w, val_tok = [], [], []
+        val_err = torch.zeros(t_val, d_out)
+
+        for s in range(k):
+            a_tr = torch.randn(128, d_in)
+            w_tr = torch.full((128,), 0.5)
+            err_tr = (a_tr @ true_dw[s].t()) * w_tr[:, None]
+            h_mats[s] = (a_tr * w_tr[:, None]).t() @ (a_tr * w_tr[:, None])
+            g_mats[s] = (a_tr * w_tr[:, None]).t() @ err_tr
+
+            a_v = torch.randn(t_val, d_in, dtype=torch.bfloat16)
+            w_v = torch.full((t_val,), 0.5)
+            tok_v = torch.arange(t_val, dtype=torch.long)
+            val_err += (a_v.float() @ true_dw[s].t()) * w_v[:, None]
+            val_a.append(a_v)
+            val_w.append(w_v)
+            val_tok.append(tok_v)
+
+        # Test MXFP8 exact round-trip + gate
+        p_w8, p_s8 = pack_mxfp8(orig_w2)
+        orig_mxfp8_deq = dequant_mxfp8(p_w8, p_s8, dtype=torch.bfloat16)
+        _, packed8, rep8 = solve_moe_layer_ridge(
+            layer_idx=20,
+            orig_w2=orig_mxfp8_deq,
+            h_mats=h_mats,
+            g_mats=g_mats,
+            train_counts=counts,
+            val_a_by_expert=val_a,
+            val_w_by_expert=val_w,
+            val_tok_by_expert=val_tok,
+            val_err=val_err.to(torch.bfloat16),
+            val_y_full_sq=float(val_err.pow(2).sum().item()) * 4.0,
+            min_tokens=16,
+            rho_max=1.0,
+            quant_mode="mxfp8",
+            orig_packed_w2={"weight": p_w8, "scale": p_s8},
+            device=torch.device("cpu"),
+        )
+        self.assertGreater(rep8.accepted_experts, 0)
+        self.assertLess(rep8.val_mse_after, rep8.val_mse_before)
+        self.assertIn("weight", packed8)
+
+        # Test NVFP4 gate monotonicity
+        denom = torch.tensor([2688.0], dtype=torch.float32)
+        p_w4, p_s4, p_a4 = pack_nvfp4(orig_w2, denominator=denom)
+        orig_nvfp4_deq = dequant_nvfp4(p_w4, p_s4, p_a4, denominator=denom, dtype=torch.bfloat16)
+        _, packed4, rep4 = solve_moe_layer_ridge(
+            layer_idx=0,
+            orig_w2=orig_nvfp4_deq,
+            h_mats=h_mats,
+            g_mats=g_mats,
+            train_counts=counts,
+            val_a_by_expert=val_a,
+            val_w_by_expert=val_w,
+            val_tok_by_expert=val_tok,
+            val_err=val_err.to(torch.bfloat16),
+            val_y_full_sq=float(val_err.pow(2).sum().item()) * 4.0,
+            min_tokens=16,
+            rho_max=1.0,
+            quant_mode="nvfp4",
+            orig_packed_w2={"weight": p_w4, "scale": p_s4, "amax": p_a4, "denominator": denom},
+            device=torch.device("cpu"),
+        )
+        self.assertLessEqual(rep4.val_mse_after, rep4.val_mse_before)
+        self.assertGreater(rep4.accepted_experts, 0)
+        self.assertEqual(packed4["weight"].dtype, torch.uint8)
 
 
 if __name__ == "__main__":

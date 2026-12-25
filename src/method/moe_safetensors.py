@@ -129,6 +129,7 @@ def slice_moe_safetensors_checkpoint(
     orig_num_experts: int,
     strip_vision: bool = False,
     strip_vision_config: bool = False,
+    tensor_overrides: Optional[Dict[str, torch.Tensor]] = None,
 ) -> MoESliceReport:
     """Slice a safetensors MoE checkpoint directly along the expert dimension.
 
@@ -207,7 +208,10 @@ def slice_moe_safetensors_checkpoint(
                     continue
 
                 layer_idx = _match_layer_idx(key)
-                if (
+                if tensor_overrides is not None and key in tensor_overrides:
+                    tensor = tensor_overrides[key].detach().cpu().contiguous()
+                    tensors_sliced += 1
+                elif (
                     layer_idx is not None
                     and layer_idx in keep_cpu
                     and tensor.ndim >= 1
