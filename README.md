@@ -28,7 +28,7 @@ Originally based on the work of [Pere Martra](https://github.com/peremartra) and
 - **Activation-Aware Dense Pruning + Ridge Reconstruction**: Exact post-SiLU output saliency (`swiglu_output`), OBS (`obs`), Wanda (`wanda`), 1D activation-Taylor (`taylor_act`), and closed-form damped Ridge `down_proj` compensation (`--use_ridge_reconstruction`) with sequential layer-by-layer calibration (`--sequential_calibration`).
 - **Base-vs-Final SFT Pruning**: Compares a post-trained model against its pre-SFT base (`--base_model_path`) via weight-decay-adjusted signed movement (`sft_movement`) and hybrid `sft_wanda` / `sft_obs` scorers so fine-tuned capabilities are preserved.
 - **Hybrid Depth + Width Pruning**: Drop redundant decoder layers (`--prune_layers`) via greedy leave-one-out forward KL or Block Influence before MLP width pruning, with automatic `layer_idx` re-indexing and per-layer config list slicing (e.g. `layer_types`).
-- **MoE REAP Expert Pruning & Lossless Safetensors Slicing**: Generic MoE discovery for 3D-fused (`Inkling2Loop`, `Qwen3Moe`, `Qwen3.5Moe`, `Mixtral`) and `ModuleList` (`DeepSeek`, `BailingMoe`, `OLMoE`) models, supporting looped transformers, `accelerate` CPU/GPU offload hooks, direct NVFP4/MXFP8 expert slicing with zero requantization loss, and optional vision-tower stripping.
+- **MoE Expert Pruning & Streaming Dense NVFP4 Pruning**: Generic MoE discovery for 3D-fused (`Inkling2Loop`, `Qwen3Moe`, `Qwen3.5Moe`, `Mixtral`) and `ModuleList` (`DeepSeek`, `BailingMoe`, `OLMoE`) models with lossless NVFP4/MXFP8 expert slicing, **plus** `<5 GB` RAM layer-streaming dense ModelOpt NVFP4 OBS/SwiGLU + Closed-Form Ridge pruning (`src/method/nvfp4_dense_prune.py`) for 30B-class models (e.g. `Muse-Glimmer-1.5-30B-NVFP4` -> `14.31 GB`, `-31.1%` held-out FFN MSE after NVFP4 repacking, `125k` KV-cache tokens on a single 24 GB GPU).
 - **Evaluation & Recovery**: Multi-sample `CorpusEvaluator` (perplexity, top-K forward KL, top-1 agreement, final-layer hidden cosine) and Minitron-style logit KD recovery (`kd_mlp_only`, `kd_full`).
 
 ## Published Pruned Models
@@ -195,13 +195,24 @@ Add `--strip_vision --strip_vision_config` to drop the vision encoder (`model.vi
 - `--max_gpu_mem`, `--max_cpu_mem`, `--strip_vision`, `--strip_vision_config`, `--inplace_save`.
 - `--reconstruct` *(opt-in experimental, OFF by default)*, `--reconstruct_samples`, `--reconstruct_rho_max`, `--reconstruct_min_tokens`: closed-form MoE Ridge `w2` compensation with per-expert quantization-aware NVFP4/MXFP8 validation gating and `<8 GB` RAM layer-streaming for `Inkling2Loop`. Lowers in-domain calibration MSE & prose perplexity (`20.681 -> 20.410` on Inkling-2-Mini 80e), though on sparse MoEs calibrated on small single-domain sets pure lossless REAP slicing generalizes better to out-of-distribution agentic/tool-calling tasks.
 
+### Streaming Dense ModelOpt NVFP4 (`src/method/nvfp4_dense_prune.py`)
+Layer-by-layer (`<5 GB` RAM, `<6 GB` VRAM) OBS/SwiGLU width pruning + Closed-Form Ridge `down_proj` reconstruction with post-NVFP4-repack monotonic validation gating, byte-exact lossless NVFP4 row-slicing for `gate_proj`/`up_proj`, optional vision stripping (`--strip_vision`), and optional BF16 `embed_tokens` conversion (`--dequant_embed_bf16`) for native `vLLM 0.35.0` Marlin `W4A16_NVFP4` serving:
+
+```sh
+PYTHONPATH=.:src .venv/bin/python -m src.method.nvfp4_dense_prune \
+  --model /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  --target_inter 14336 --method obs --ridge_damping 0.5 \
+  --strip_vision --dequant_embed_bf16 \
+  --output_dir ./muse-glimmer-1.5-pruned-14336-nvfp4
+```
+
 ## Running Tests
 
 ```sh
 PYTHONPATH=.:src .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Covers architecture auto-discovery, padding exclusion, OBS/Ridge reconstruction, SFT movement, 1D activation-Taylor, corpus evaluation, logit KD recovery, hybrid depth + width pruning, and MoE REAP + lossless NVFP4/MXFP8 safetensors slicing + closed-form MoE Ridge reconstruction (`19` tests).
+Covers architecture auto-discovery, padding exclusion, OBS/Ridge reconstruction, SFT movement, 1D activation-Taylor, corpus evaluation, logit KD recovery, hybrid depth + width pruning, MoE REAP + lossless NVFP4/MXFP8 safetensors slicing + closed-form MoE Ridge reconstruction, and streaming dense ModelOpt NVFP4 OBS + Ridge pruning (`21` tests).
 
 ## License
 
