@@ -1,6 +1,6 @@
 # Llama-Pruning
 
-![Llama-pruning-image](/assets/llama-pruning.jpg "Llama pruning")
+![Llama-pruning-image](/assets/llama-pruning.webp "Llama pruning")
 
 A structured pruning toolkit for **dense** and **Mixture-of-Experts (MoE)** LLMs — supporting automatic architecture discovery, activation-aware width pruning with closed-form Ridge reconstruction, Base-vs-Final (SFT movement) pruning, hybrid depth + width pruning, logit distillation recovery, and **lossless REAP expert slicing** for natively quantized NVFP4/MXFP8 MoE checkpoints.
 
