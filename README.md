@@ -157,6 +157,7 @@ Add `--strip_vision --strip_vision_config` to drop the vision encoder (`model.vi
 |---|---|---|---|
 | **Data-aware (Recommended)** | `swiglu_output` (`out`, `flap`) | Forward | Exact post-SiLU output saliency `‖z_k‖₂ · ‖W_down[:,k]‖₂` |
 | | `obs` (`obs_ridge`) | Forward + Gram | Optimal Brain Surgeon saliency `‖W_down[:,k]‖₂² / (2[G⁻¹]_kk)` |
+| | `block_obs` (`bobs`, `iterative_obs`) | Forward + Gram | Iterative Schur-complement Block-OBS for high-ratio (`40–50%+`) width pruning (prevents dropping collinear twin neurons together) |
 | | `wanda` (`wd`) | Forward | Per-element `|W_ij| · ‖X_:,j‖₂` reduced per neuron |
 | | `taylor_act` (`tla`, `act_taylor`) | Fwd + 1D bwd | Lightweight 1D activation-Taylor `|z · ∂L/∂z|` |
 | | `taylor` (`tl`) | Fwd + full bwd | First-order weight Taylor `(W ⊙ ∂L/∂W)²` |
@@ -201,9 +202,9 @@ Layer-by-layer (`<5 GB` RAM, `<6 GB` VRAM) OBS/SwiGLU width pruning + Closed-For
 ```sh
 PYTHONPATH=.:src .venv/bin/python -m src.method.nvfp4_dense_prune \
   --model /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
-  --target_inter 14336 --method obs --ridge_damping 0.5 \
-  --strip_vision --dequant_embed_bf16 \
-  --output_dir ./muse-glimmer-1.5-pruned-14336-nvfp4
+  --target_inter 9984 --method auto \
+  --use_chat_template --strip_vision --dequant_embed_bf16 \
+  --output_dir ./muse-glimmer-1.5-pruned-9984-nvfp4
 ```
 
 ## Running Tests

@@ -14,6 +14,7 @@ class PruneMethod:
     WANDA = "wanda"
     SWIGLU_OUTPUT = "swiglu_output"
     OBS = "obs"
+    BLOCK_OBS = "block_obs"
     TAYLOR = "taylor"
     TAYLOR_ACT = "taylor_act"
     WANDA_TAYLOR = "wanda_taylor"
@@ -37,6 +38,8 @@ PRUNE_METHOD_ALIASES = {
     "out": PruneMethod.SWIGLU_OUTPUT,
     "flap": PruneMethod.SWIGLU_OUTPUT,
     "obs_ridge": PruneMethod.OBS,
+    "bobs": PruneMethod.BLOCK_OBS,
+    "iterative_obs": PruneMethod.BLOCK_OBS,
     "tl": PruneMethod.TAYLOR,
     "tla": PruneMethod.TAYLOR_ACT,
     "act_taylor": PruneMethod.TAYLOR_ACT,
@@ -58,6 +61,7 @@ METHODS_NEED_CALIBRATION = {
     PruneMethod.WANDA,
     PruneMethod.SWIGLU_OUTPUT,
     PruneMethod.OBS,
+    PruneMethod.BLOCK_OBS,
     PruneMethod.TAYLOR,
     PruneMethod.TAYLOR_ACT,
     PruneMethod.WANDA_TAYLOR,
@@ -79,6 +83,7 @@ METHODS_NEED_ACT_GRADS = {
 # Methods that need the down_proj activation Gram matrix G = Z^T Z.
 METHODS_NEED_GRAM = {
     PruneMethod.OBS,
+    PruneMethod.BLOCK_OBS,
     PruneMethod.SFT_OBS,
 }
 
@@ -88,6 +93,7 @@ METHODS_VIA_SCORERS = {
     PruneMethod.WANDA,
     PruneMethod.SWIGLU_OUTPUT,
     PruneMethod.OBS,
+    PruneMethod.BLOCK_OBS,
     PruneMethod.TAYLOR,
     PruneMethod.TAYLOR_ACT,
     PruneMethod.WANDA_TAYLOR,

@@ -1,6 +1,7 @@
 """Advanced structured pruning scorers:
   * swiglu_output — exact post-nonlinearity output energy ||z_k||_2 * ||W_down[:, k]||_2
   * obs           — Optimal Brain Surgeon collinearity-aware saliency via G = Z^T Z
+  * block_obs     — Iterative Schur-complement Block-OBS for high-ratio (40-50%+) pruning
   * taylor_act    — lightweight 1D neuron-level activation-Taylor |z_k * dL/dz_k|
   * sft_movement  — weight-decay-adjusted signed movement + directional rotation
   * sft_wanda     — soft-OR hybrid of swiglu_output + functional SFT movement
@@ -14,7 +15,7 @@ import torch.nn as nn
 
 from src.calibration.stats import ProjStats
 from src.config.method_config import MethodConfig
-from src.method.reconstruct import compute_obs_importance
+from src.method.reconstruct import compute_block_obs_importance, compute_obs_importance
 from src.method.scorers import (
     _combine,
     _ensure_resolved,
@@ -142,6 +143,29 @@ def obs(
         down_weight=resolved.get_down_weight(),
         gram=stats["down_proj"].input_gram,
         damping=ridge_damping,
+    )
+
+
+@register("block_obs", needs_calibration=True, needs_gram=True)
+def block_obs(
+    mlp: Union[ResolvedMLP, nn.Module],
+    stats: Optional[Dict[str, ProjStats]] = None,
+    ridge_damping: float = 5e-2,
+    prune_percent: float = 0.5,
+    target_size: Optional[int] = None,
+    **_,
+) -> torch.Tensor:
+    """Iterative Schur-complement Block-OBS saliency for high-ratio MLP width pruning."""
+    if stats is None or "down_proj" not in stats or stats["down_proj"].input_gram is None:
+        raise ValueError("block_obs scorer requires down_proj Gram matrix calibration (collect_gram=True)")
+
+    resolved = _ensure_resolved(mlp)
+    return compute_block_obs_importance(
+        down_weight=resolved.get_down_weight(),
+        gram=stats["down_proj"].input_gram,
+        target_inter=target_size,
+        prune_percent=prune_percent,
+        damping=max(ridge_damping, 1e-2),
     )
 
 

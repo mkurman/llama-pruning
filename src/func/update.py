@@ -421,6 +421,8 @@ def update_model(
                 base_down=base_down,
                 sft_delta_beta=config.sft_delta_beta,
                 ridge_damping=config.ridge_damping,
+                prune_percent=config.prune_percent,
+                target_size=config.target_size,
             )
 
         reconstruct_fn = None

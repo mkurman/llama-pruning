@@ -103,6 +103,83 @@ def compute_obs_importance(
         return torch.sqrt((w_col_sq * diag.clamp_min(0.0)).clamp_min(0.0)).to(orig_device)
 
 
+def compute_block_obs_importance(
+    down_weight: torch.Tensor,
+    gram: torch.Tensor,
+    target_inter: Optional[int] = None,
+    prune_percent: float = 0.5,
+    n_steps: int = 8,
+    damping: float = 5e-2,
+    eps: float = 1e-12,
+    post_norm_scale: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Iterative Schur-complement Block-OBS saliency for high-ratio width pruning.
+
+    Eliminates neurons in ``n_steps`` blocks while recomputing the damped inverse
+    Gram diagonal ``[(G_active + lambda I)^{-1}]_{kk}`` on the surviving subset at
+    every step, preventing both twins of a collinear neuron pair from being pruned
+    simultaneously at 40-50%+ compression ratios.
+
+    Returns a 1D float32 score tensor ``[orig_inter]`` whose top-``target_inter``
+    indices match the exact ``n_steps`` iterative Block-OBS survivor set.
+    """
+    orig_device = down_weight.device
+    orig_inter = int(down_weight.shape[1])
+    if target_inter is None:
+        num_drop = min(max(1, int(round(prune_percent * orig_inter))), orig_inter - 1)
+        target_inter = orig_inter - num_drop
+    target_inter = max(1, min(int(target_inter), orig_inter))
+
+    if target_inter >= orig_inter:
+        return compute_obs_importance(down_weight, gram, damping=damping)
+
+    calc_device = _select_linalg_device(orig_device, gram.size(0))
+    w_f = down_weight.detach().to(device=calc_device, dtype=torch.float32)
+    if post_norm_scale is not None:
+        w_f = post_norm_scale.detach().to(device=calc_device, dtype=torch.float32).unsqueeze(1) * w_f
+    w_col_sq = w_f.pow(2).sum(dim=0)
+
+    g = gram.to(device=calc_device, dtype=torch.float32)
+    if g.diagonal().max().item() <= eps:
+        return torch.sqrt(w_col_sq.clamp_min(0.0)).to(orig_device)
+
+    eff_steps = max(1, min(int(n_steps), orig_inter - target_inter))
+    total_drop = orig_inter - target_inter
+    base_step = max(1, total_drop // eff_steps)
+
+    active = torch.arange(orig_inter, device=calc_device, dtype=torch.long)
+    out_scores = torch.zeros(orig_inter, device=calc_device, dtype=torch.float32)
+
+    for s in range(eff_steps):
+        cur_n = active.numel()
+        target_n = target_inter if (s == eff_steps - 1) else max(target_inter, cur_n - base_step)
+        g_sub = g.index_select(0, active).index_select(1, active)
+        chol = _damped_cholesky(g_sub, base_damping=damping)
+        h_inv_diag = torch.cholesky_inverse(chol).diagonal().clamp_min(eps)
+        del chol, g_sub
+        raw = torch.sqrt((w_col_sq.index_select(0, active) / h_inv_diag).clamp_min(0.0))
+        del h_inv_diag
+
+        # Normalize within tier [0, 1) and add step tier offset (s + 1) so later tiers strictly dominate
+        r_max = float(raw.max().item())
+        tier_norm = raw / (r_max + 1e-8) if r_max > 0.0 else torch.zeros_like(raw)
+
+        keep_local = torch.topk(raw, k=target_n, largest=True, sorted=False).indices.sort().values
+        keep_mask = torch.zeros(cur_n, dtype=torch.bool, device=calc_device)
+        keep_mask[keep_local] = True
+        drop_local = (~keep_mask).nonzero().squeeze(-1)
+
+        if drop_local.numel() > 0:
+            out_scores[active.index_select(0, drop_local)] = float(s) + 0.99 * tier_norm.index_select(0, drop_local)
+
+        active = active.index_select(0, keep_local)
+        if s == eff_steps - 1:
+            out_scores[active] = float(eff_steps) + tier_norm.index_select(0, keep_local)
+        del raw, tier_norm, keep_local, keep_mask, drop_local
+
+    return out_scores.to(orig_device)
+
+
 def reconstruct_down_proj_ridge(
     down_weight: torch.Tensor,
     gram: torch.Tensor,

@@ -29,7 +29,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.method.reconstruct import _damped_cholesky
+from src.method.reconstruct import (
+    _damped_cholesky,
+    compute_block_obs_importance,
+    compute_obs_importance,
+)
 
 
 E2M1_POS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -135,6 +139,7 @@ class DenseLayerPruneReport:
     val_rel_err_naive: float
     val_rel_err_final: float
     mean_rel_dw: float
+    selected_method: str = "swiglu_output"
 
     @property
     def mse_reduction_pct(self) -> float:
@@ -153,9 +158,13 @@ def prune_dense_mlp_layer_ridge_nvfp4(
     damping_grid: Sequence[float] = (0.05, 0.2, 0.5, 1.5, 4.0),
     quantize_nvfp4: bool = True,
     device: Optional[torch.device] = None,
+    method: str = "auto",
+    post_ffn_norm_weight: Optional[torch.Tensor] = None,
+    block_obs_steps: int = 8,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]], DenseLayerPruneReport]:
-    """Select top-``target_inter`` neurons via SwiGLU-output saliency and solve closed-form Ridge
-    compensation for ``down_proj``, validated AFTER NVFP4 repacking on held-out ``z_val``.
+    """Select top-``target_inter`` neurons via ``swiglu_output``, ``obs``, ``block_obs``, or ``auto``
+    (per-layer validation tournament between ``swiglu_output`` and ``block_obs``) and solve closed-form
+    Ridge compensation for ``down_proj``, validated AFTER NVFP4 repacking on held-out ``z_val``.
 
     Returns ``(keep_idx_sorted, w_down_final_bf16, packed_nvfp4_or_none, report)``.
     """
@@ -164,73 +173,122 @@ def prune_dense_mlp_layer_ridge_nvfp4(
 
     w_full = down_weight_bf16.to(device=dev, dtype=torch.float32)
     g = gram_train.to(device=dev, dtype=torch.float32)
+    post_scale = None
+    if post_ffn_norm_weight is not None:
+        post_scale = 1.0 + post_ffn_norm_weight.to(device=dev, dtype=torch.float32)
+        w_for_score = post_scale.unsqueeze(1) * w_full
+    else:
+        w_for_score = w_full
 
-    # SwiGLU-output exact saliency: ||z_k||_2 * ||W_down[:, k]||_2
     z_l2 = torch.sqrt(g.diagonal().clamp(min=0.0))
-    w_col_l2 = w_full.norm(p=2, dim=0)
-    saliency = z_l2 * w_col_l2
+    sal_swiglu = z_l2 * w_for_score.norm(p=2, dim=0)
+    keep_swiglu = torch.sort(torch.topk(sal_swiglu, k=target_inter, largest=True, sorted=False).indices).values
 
-    keep_idx = torch.sort(torch.topk(saliency, k=target_inter, largest=True, sorted=False).indices).values
-    keep_mask = torch.zeros(orig_inter, dtype=torch.bool, device=dev)
-    keep_mask[keep_idx] = True
-    rem_idx = (~keep_mask).nonzero().squeeze(-1)
+    candidates: List[Tuple[str, torch.Tensor]] = []
+    if method == "swiglu_output":
+        candidates.append(("swiglu_output", keep_swiglu))
+    elif method == "obs":
+        sal_obs = compute_obs_importance(w_for_score, g, damping=1e-2)
+        candidates.append(("obs", torch.sort(torch.topk(sal_obs, k=target_inter, largest=True, sorted=False).indices).values))
+    elif method == "block_obs":
+        sal_bobs = compute_block_obs_importance(
+            w_full, g, target_inter=target_inter, n_steps=block_obs_steps, damping=5e-2, post_norm_scale=post_scale
+        )
+        candidates.append(("block_obs", torch.sort(torch.topk(sal_bobs, k=target_inter, largest=True, sorted=False).indices).values))
+    elif method == "auto":
+        candidates.append(("swiglu_output", keep_swiglu))
+        sal_bobs = compute_block_obs_importance(
+            w_full, g, target_inter=target_inter, n_steps=block_obs_steps, damping=5e-2, post_norm_scale=post_scale
+        )
+        keep_bobs = torch.sort(torch.topk(sal_bobs, k=target_inter, largest=True, sorted=False).indices).values
+        if not torch.equal(keep_swiglu, keep_bobs):
+            candidates.append(("block_obs", keep_bobs))
+    else:
+        raise ValueError(f"Unsupported NVFP4 dense pruning method '{method}'")
 
-    # Exact validation reference output
     zv = z_val.to(device=dev, dtype=torch.float32)
-    zv_k = zv.index_select(1, keep_idx)
     y_ref = F.linear(zv, w_full)
     y_ref_sq = float(y_ref.pow(2).sum().item()) + 1e-18
 
-    # Naive column-sliced baseline (after NVFP4 packing if enabled)
-    w_k_naive = w_full.index_select(1, keep_idx)
+    # Naive baseline is uncompensated swiglu_output slice
+    w_k_base = w_full.index_select(1, keep_swiglu)
     if quantize_nvfp4:
-        p_naive = pack_modelopt_nvfp4(w_k_naive.to(torch.bfloat16))
-        w_k_naive_eff = dequant_modelopt_nvfp4(p_naive[0], p_naive[1], p_naive[2], dtype=torch.float32)
+        p_base = pack_modelopt_nvfp4(w_k_base.to(torch.bfloat16))
+        w_k_base_eff = dequant_modelopt_nvfp4(p_base[0], p_base[1], p_base[2], dtype=torch.float32)
     else:
-        p_naive = None
-        w_k_naive_eff = w_k_naive
-
-    naive_se = float((y_ref - F.linear(zv_k, w_k_naive_eff)).pow(2).sum().item())
+        p_base = None
+        w_k_base_eff = w_k_base
+    naive_se = float((y_ref - F.linear(zv.index_select(1, keep_swiglu), w_k_base_eff)).pow(2).sum().item())
     naive_mse = naive_se / max(y_ref.numel(), 1)
     naive_rel = (naive_se / y_ref_sq) ** 0.5
 
-    best_se = naive_se
-    best_w_eff = w_k_naive_eff
-    best_packed = p_naive
+    best_se = float("inf")
+    best_w_eff = w_k_base_eff
+    best_packed = p_base
     best_damp = 0.0
     used_ridge = False
     best_rel_dw = 0.0
+    best_keep_idx = keep_swiglu
+    best_method_name = candidates[0][0]
 
-    # Closed-form Ridge compensation: (G_KK + lam I) dW_K^T = G_KR W_R^T
-    if rem_idx.numel() > 0:
-        g_kk = g.index_select(0, keep_idx).index_select(1, keep_idx)
-        g_kr = g.index_select(0, keep_idx).index_select(1, rem_idx)
-        w_r = w_full.index_select(1, rem_idx)
-        rhs = g_kr @ w_r.t()  # [K, D]
-        del g_kr, w_r
+    for cand_name, keep_idx in candidates:
+        keep_mask = torch.zeros(orig_inter, dtype=torch.bool, device=dev)
+        keep_mask[keep_idx] = True
+        rem_idx = (~keep_mask).nonzero().squeeze(-1)
+        zv_k = zv.index_select(1, keep_idx)
 
-        w_k_norm = float(w_k_naive.norm().item()) + 1e-12
-        for damp in damping_grid:
-            chol = _damped_cholesky(g_kk, base_damping=float(damp))
-            dw_t = torch.cholesky_solve(rhs, chol)  # [K, D]
-            w_cand = w_k_naive + dw_t.t()
-            if quantize_nvfp4:
-                p_cand = pack_modelopt_nvfp4(w_cand.to(torch.bfloat16))
-                w_eff = dequant_modelopt_nvfp4(p_cand[0], p_cand[1], p_cand[2], dtype=torch.float32)
-            else:
-                p_cand = None
-                w_eff = w_cand
+        w_k_naive = w_full.index_select(1, keep_idx)
+        if quantize_nvfp4:
+            p_naive = pack_modelopt_nvfp4(w_k_naive.to(torch.bfloat16))
+            w_k_naive_eff = dequant_modelopt_nvfp4(p_naive[0], p_naive[1], p_naive[2], dtype=torch.float32)
+        else:
+            p_naive = None
+            w_k_naive_eff = w_k_naive
 
-            se = float((y_ref - F.linear(zv_k, w_eff)).pow(2).sum().item())
-            if se < best_se:
-                best_se = se
-                best_w_eff = w_eff
-                best_packed = p_cand
-                best_damp = float(damp)
-                used_ridge = True
-                best_rel_dw = float(dw_t.norm().item()) / w_k_norm
-            del chol, dw_t, w_cand
-        del g_kk, rhs
+        cand_naive_se = float((y_ref - F.linear(zv_k, w_k_naive_eff)).pow(2).sum().item())
+        if cand_naive_se < best_se:
+            best_se = cand_naive_se
+            best_w_eff = w_k_naive_eff
+            best_packed = p_naive
+            best_damp = 0.0
+            used_ridge = False
+            best_rel_dw = 0.0
+            best_keep_idx = keep_idx
+            best_method_name = cand_name
+
+        if rem_idx.numel() > 0:
+            g_kk = g.index_select(0, keep_idx).index_select(1, keep_idx)
+            g_kr = g.index_select(0, keep_idx).index_select(1, rem_idx)
+            w_r = w_full.index_select(1, rem_idx)
+            rhs = g_kr @ w_r.t()
+            del g_kr, w_r
+
+            w_k_norm = float(w_k_naive.norm().item()) + 1e-12
+            for damp in damping_grid:
+                if float(damp) <= 0.0:
+                    continue
+                chol = _damped_cholesky(g_kk, base_damping=float(damp))
+                dw_t = torch.cholesky_solve(rhs, chol)
+                w_cand = w_k_naive + dw_t.t()
+                if quantize_nvfp4:
+                    p_cand = pack_modelopt_nvfp4(w_cand.to(torch.bfloat16))
+                    w_eff = dequant_modelopt_nvfp4(p_cand[0], p_cand[1], p_cand[2], dtype=torch.float32)
+                else:
+                    p_cand = None
+                    w_eff = w_cand
+
+                se = float((y_ref - F.linear(zv_k, w_eff)).pow(2).sum().item())
+                if se < best_se:
+                    best_se = se
+                    best_w_eff = w_eff
+                    best_packed = p_cand
+                    best_damp = float(damp)
+                    used_ridge = True
+                    best_rel_dw = float(dw_t.norm().item()) / w_k_norm
+                    best_keep_idx = keep_idx
+                    best_method_name = cand_name
+                del chol, dw_t, w_cand
+            del g_kk, rhs
 
     final_mse = best_se / max(y_ref.numel(), 1)
     final_rel = (best_se / y_ref_sq) ** 0.5
@@ -250,8 +308,9 @@ def prune_dense_mlp_layer_ridge_nvfp4(
         val_rel_err_naive=naive_rel,
         val_rel_err_final=final_rel,
         mean_rel_dw=best_rel_dw,
+        selected_method=best_method_name,
     )
-    return keep_idx.cpu(), best_w_eff.to(torch.bfloat16).cpu(), packed_cpu, rep
+    return best_keep_idx.cpu(), best_w_eff.to(torch.bfloat16).cpu(), packed_cpu, rep
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +394,7 @@ def prune_muse_glimmer_nvfp4_streaming(
     dst_dir: str,
     batches: Sequence[Dict[str, torch.Tensor]],
     target_intermediate_size: int,
+    method: str = "auto",
     val_fraction: float = 0.2,
     damping_grid: Sequence[float] = (0.05, 0.2, 0.5, 1.5, 4.0),
     strip_vision: bool = True,
@@ -486,7 +546,8 @@ def prune_muse_glimmer_nvfp4_streaming(
         z_val_all = torch.cat(z_val_chunks, dim=0)
         del h_mid_chunks, z_val_chunks
 
-        # Solve OBS/SwiGLU-output + Closed-Form Ridge on down_proj (validated AFTER NVFP4 packing!)
+        # Solve neuron selection (swiglu_output / obs / block_obs / auto) + Closed-Form Ridge on down_proj
+        post_ffn_w = getattr(getattr(layer, "post_feedforward_layernorm", None), "weight", None)
         keep_idx, w_down_new_bf16, packed_down, rep = prune_dense_mlp_layer_ridge_nvfp4(
             layer_idx=l_idx,
             down_weight_bf16=layer.mlp.down_proj.weight.data,
@@ -496,6 +557,8 @@ def prune_muse_glimmer_nvfp4_streaming(
             damping_grid=damping_grid,
             quantize_nvfp4=True,
             device=dev,
+            method=method,
+            post_ffn_norm_weight=post_ffn_w.data if post_ffn_w is not None else None,
         )
         del gram_train, z_val_all
         keep_indices_by_layer[l_idx] = keep_idx
@@ -506,7 +569,7 @@ def prune_muse_glimmer_nvfp4_streaming(
         if show_progress:
             print(
                 f"  [Dense-NVFP4 L{l_idx:02d}] {orig_inter}->{target_intermediate_size} | "
-                f"ridge={int(rep.used_ridge)} damp={rep.best_damping:4.2f} | "
+                f"method={rep.selected_method} ridge={int(rep.used_ridge)} damp={rep.best_damping:4.2f} | "
                 f"rel_err {rep.val_rel_err_naive:.4f} -> {rep.val_rel_err_final:.4f} "
                 f"(MSE -{rep.mse_reduction_pct:5.2f}%, |dW|={100*rep.mean_rel_dw:.2f}%)"
             )
@@ -653,17 +716,16 @@ def prune_muse_glimmer_nvfp4_streaming(
 def main() -> None:
     import argparse
 
-    p = argparse.ArgumentParser(description="Streaming Dense ModelOpt NVFP4 OBS/SwiGLU + Ridge Pruner (<5 GB RAM)")
+    p = argparse.ArgumentParser(description="Streaming Dense ModelOpt NVFP4 OBS/Block-OBS/SwiGLU Pruner (<5 GB RAM)")
     p.add_argument("--model", required=True, help="Local path or HF snapshot directory of ModelOpt NVFP4 checkpoint")
     p.add_argument("--output_dir", required=True, help="Output directory for pruned NVFP4 checkpoint")
-    p.add_argument("--target_inter", type=int, required=True, help="Target MLP intermediate_size (multiple of 16)")
-    p.add_argument("--method", choices=["obs", "swiglu_output"], default="obs")
-    p.add_argument("--ridge_damping", type=float, default=0.5)
-    p.add_argument("--num_cal", type=int, default=60, help="Total calibration sequences (default 60 balanced)")
+    p.add_argument("--target_inter", type=int, required=True, help="Target MLP intermediate_size (multiple of 128)")
+    p.add_argument("--method", choices=["auto", "block_obs", "obs", "swiglu_output"], default="auto")
+    p.add_argument("--num_cal", type=int, default=120, help="Total calibration sequences")
     p.add_argument("--max_length", type=int, default=512)
+    p.add_argument("--use_chat_template", action="store_true", default=True, help="Apply native tokenizer chat_template")
     p.add_argument("--strip_vision", action="store_true", help="Drop vision tower weights & config entries")
     p.add_argument("--dequant_embed_bf16", action="store_true", help="Convert embed_tokens to BF16 for vLLM compatibility")
-    p.add_argument("--device", default="cuda:0")
     args = p.parse_args()
 
     from datasets import load_dataset
@@ -671,28 +733,32 @@ def main() -> None:
 
     tok = AutoTokenizer.from_pretrained(args.model)
     ds = load_dataset("angrygiraffe/claude-opus-4.6-4.7-reasoning-8.7k", split="train")
-    texts = []
+    batches = []
     for row in ds:
         msgs = row.get("messages") or row.get("conversations")
-        if isinstance(msgs, list) and msgs:
+        if args.use_chat_template and isinstance(msgs, list) and msgs and getattr(tok, "chat_template", None):
+            try:
+                t = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+            except Exception:
+                t = "\n".join(str(m.get("content") or m.get("value") or "") for m in msgs)
+        elif isinstance(msgs, list) and msgs:
             t = "\n".join(str(m.get("content") or m.get("value") or "") for m in msgs)
         else:
             t = str(row.get("text") or row.get("prompt") or "")
         if len(t) > 120:
-            texts.append(t)
-        if len(texts) >= args.num_cal:
+            ids = torch.tensor(tok.encode(t, add_special_tokens=False)[: args.max_length], dtype=torch.long)
+            if ids.numel() >= 32:
+                batches.append({"input_ids": ids, "attention_mask": torch.ones_like(ids)})
+        if len(batches) >= args.num_cal:
             break
-    seqs = [tok.encode(t, add_special_tokens=True)[: args.max_length] for t in texts]
-    streaming_prune_muse_nvfp4(
+    prune_muse_glimmer_nvfp4_streaming(
         src_dir=args.model,
         dst_dir=args.output_dir,
+        batches=batches,
         target_intermediate_size=args.target_inter,
-        calib_token_ids=seqs,
         method=args.method,
-        ridge_damping=args.ridge_damping,
         strip_vision=args.strip_vision,
         dequant_embed_bf16=args.dequant_embed_bf16,
-        device=args.device,
     )
 
 
