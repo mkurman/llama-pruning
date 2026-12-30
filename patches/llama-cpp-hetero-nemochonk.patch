@@ -1,0 +1,190 @@
+diff --git a/conversion/nemochonk.py b/conversion/nemochonk.py
+index 49b490c0e..e7311b864 100644
+--- a/conversion/nemochonk.py
++++ b/conversion/nemochonk.py
+@@ -57,6 +57,19 @@ class NemoChonkModel(TextModel):
+     def set_vocab(self):
+         self._set_vocab_mistral()
+ 
++    def _block_expert_counts(self) -> list[int] | None:
++        moe = self.hparams["moe"]
++        b_exps = moe.get("block_num_experts")
++        if not b_exps:
++            return None
++        counts = [int(x) for x in b_exps]
++        if self.has_mtp and len(counts) == self.block_count - 1:
++            mtp_e = int(self.hparams.get("mtp", {}).get("moe", {}).get("num_experts", moe["num_experts"]))
++            counts.append(mtp_e)
++        if len(counts) != self.block_count:
++            raise ValueError(f"block_num_experts length {len(counts)} != block_count {self.block_count}")
++        return counts
++
+     def set_gguf_parameters(self):
+         super().set_gguf_parameters()
+         w = self.gguf_writer
+@@ -66,7 +79,8 @@ class NemoChonkModel(TextModel):
+         if self.has_mtp:
+             w.add_nextn_predict_layers(1)
+         residual = hp["residual"]["wide_residual"]
+-        w.add_expert_count(moe["num_experts"])
++        b_counts = self._block_expert_counts()
++        w.add_expert_count(b_counts if b_counts is not None else moe["num_experts"])
+         w.add_expert_used_count(moe["num_experts_per_tok"])
+         w.add_expert_shared_count(moe["num_shared_experts"])
+         w.add_expert_feed_forward_length([moe["expert_hidden_dim"] if "E" in b else 0 for b in self.blocks])
+@@ -119,6 +133,7 @@ class NemoChonkModel(TextModel):
+             tensors[name] = load
+         self.model_tensors = tensors
+ 
++        b_counts = self._block_expert_counts()
+         for bid, block in enumerate(self.blocks):
+             if self.mtp_only and bid != self.block_count - 1:
+                 continue
+@@ -128,10 +143,11 @@ class NemoChonkModel(TextModel):
+                 tensors[f"layers.{bid}.attention.conv1d.weight"] = lambda kernel=kernel: kernel
+             if "E" not in block:
+                 continue
++            n_exp_bid = b_counts[bid] if b_counts is not None else self.hparams["moe"]["num_experts"]
+             prefix = f"layers.{bid}.experts."
+             for proj, kind in (("w1", T.FFN_UP_EXP), ("w2", T.FFN_DOWN_EXP)):
+                 loaders = []
+-                for eid in range(self.hparams["moe"]["num_experts"]):
++                for eid in range(n_exp_bid):
+                     name = f"{prefix}{eid}.{proj}.weight"
+                     loaders.append((self.model_tensors.pop(name), self.model_tensors.pop(name + "_scale")))
+                 self.gguf_writer.add_tensor(self.format_tensor_name(kind, bid), self._mxfp4_expert_tensor(loaders),
+diff --git a/gguf-py/gguf/gguf_writer.py b/gguf-py/gguf/gguf_writer.py
+index 6c46a1dc6..eb5abb487 100644
+--- a/gguf-py/gguf/gguf_writer.py
++++ b/gguf-py/gguf/gguf_writer.py
+@@ -899,8 +899,11 @@ class GGUFWriter:
+     def add_final_logit_sigmoid_capping(self, scale: float, shift: float, temperature: float) -> None:
+         self.add_array(Keys.LLM.FINAL_LOGIT_SIGMOID_CAPPING.format(arch=self.arch), [scale, shift, temperature])
+ 
+-    def add_expert_count(self, count: int) -> None:
+-        self.add_uint32(Keys.LLM.EXPERT_COUNT.format(arch=self.arch), count)
++    def add_expert_count(self, count: int | Sequence[int]) -> None:
++        if isinstance(count, int):
++            self.add_uint32(Keys.LLM.EXPERT_COUNT.format(arch=self.arch), count)
++        else:
++            self.add_array(Keys.LLM.EXPERT_COUNT.format(arch=self.arch), count)
+ 
+     def add_expert_used_count(self, count: int | Sequence[int]) -> None:
+         if isinstance(count, int):
+diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
+index e4337486f..63d6fc790 100644
+--- a/src/llama-hparams.cpp
++++ b/src/llama-hparams.cpp
+@@ -79,6 +79,14 @@ uint32_t llama_hparams::n_ff_exp(uint32_t il) const {
+     GGML_ABORT("fatal error");
+ }
+ 
++uint32_t llama_hparams::n_expert_layer(uint32_t il) const {
++    if (il < n_layer_all) {
++        return n_expert_arr[il] ? n_expert_arr[il] : n_expert;
++    }
++
++    GGML_ABORT("fatal error");
++}
++
+ uint32_t llama_hparams::n_expert_used(uint32_t il) const {
+     if (il < n_layer_all) {
+         return n_expert_used_arr[il];
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index fcaef3fe2..68e439a5c 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -115,6 +115,8 @@ struct llama_hparams {
+ 
+     // per-layer expert feed-forward size
+     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_arr;
++    // per-layer routed expert count (0 falls back to scalar n_expert)
++    std::array<uint32_t, LLAMA_MAX_LAYERS> n_expert_arr;
+     // per-layer top-k expert routing count
+     std::array<uint32_t, LLAMA_MAX_LAYERS> n_expert_used_arr;
+ 
+@@ -510,6 +512,8 @@ struct llama_hparams {
+ 
+     uint32_t n_ff_exp(uint32_t il = 0) const;
+ 
++    uint32_t n_expert_layer(uint32_t il = 0) const;
++
+     uint32_t n_expert_used(uint32_t il = 0) const;
+ 
+     // return the maximum n_expert_used across all layers
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index de8423965..6ffc3ba11 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1658,7 +1658,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
+     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
+     GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
+-    ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
++    std::fill(hparams.n_expert_arr.begin(), hparams.n_expert_arr.end(), 0);
++    ml.get_key_or_arr(LLM_KV_EXPERT_COUNT,     hparams.n_expert_arr,     hparams.n_layer_all, false);
++    hparams.n_expert = *std::max_element(hparams.n_expert_arr.begin(), hparams.n_expert_arr.begin() + hparams.n_layer_all);
+     std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
+     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
+     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
+@@ -1667,6 +1669,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+     if (arch == LLM_ARCH_HUNYUAN_VL || arch == LLM_ARCH_HUNYUAN_DENSE) {
+         if (hparams.n_expert <= 1) {
+             hparams.n_expert = 0;
++            std::fill(hparams.n_expert_arr.begin(), hparams.n_expert_arr.end(), 0);
+             std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
+         }
+     }
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 9734d2543..b5ca8094d 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -70,12 +70,13 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
+         if (hparams.n_ff_exp(i) == 0) {
+             continue;
+         }
+-        if (hparams.n_expert_used(i) == 0 || hparams.n_expert_used(i) > hparams.n_expert) {
++        const uint32_t n_exp_i = hparams.n_expert_layer(i);
++        if (hparams.n_expert_used(i) == 0 || hparams.n_expert_used(i) > n_exp_i) {
+             throw std::runtime_error(format("invalid NemoChonk active expert count in layer %u", i));
+         }
+         if (hparams.moe_latent_size == 0 || hparams.moe_latent_size > max_width ||
+                 hparams.n_ff_exp(i) > max_width ||
+-                hparams.n_ff_exp(i) > max_elements / hparams.moe_latent_size / hparams.n_expert) {
++                hparams.n_ff_exp(i) > max_elements / hparams.moe_latent_size / n_exp_i) {
+             throw std::runtime_error(format("invalid NemoChonk expert dimensions in layer %u", i));
+         }
+     }
+@@ -167,18 +168,19 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
+         } else {
+             const int64_t d = hparams.moe_latent_size;
+             const int64_t f = hparams.n_ff_exp(i);
++            const int64_t n_exp_i = hparams.n_expert_layer(i);
+ 
+             if (!draft) {
+                 l.hc_moe_read = create_tensor(tn(LLM_TENSOR_HC_MOE_READ, "weight", i), {n_stream}, 0);
+             }
+             l.ffn_pre_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), {n_embd}, draft ? flags | TENSOR_NOT_REQUIRED : 0);
+-            l.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, flags);
+-            l.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, flags);
++            l.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_exp_i}, flags);
++            l.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_exp_i}, flags);
+             l.ffn_latent_down  = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN,  "weight", i), {n_embd, d}, flags);
+             l.ffn_latent_up    = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,    "weight", i), {d, n_embd}, flags);
+             l.ffn_routed_norm  = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_NORM,  "weight", i), {d}, flags);
+-            l.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", i), {d, f, n_expert}, flags);
+-            l.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {f, d, n_expert}, flags);
++            l.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", i), {d, f, n_exp_i}, flags);
++            l.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {f, d, n_exp_i}, flags);
+             l.ffn_up_shexp     = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,     "weight", i), {n_embd, f}, flags);
+             l.ffn_down_shexp   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,   "weight", i), {f, n_embd}, flags);
+         }
+@@ -326,7 +328,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
+             nullptr,
+             l.ffn_down_exps,
+             l.ffn_exp_probs_b,
+-            hparams.n_expert, hparams.n_expert_used(il),
++            hparams.n_expert_layer(il), hparams.n_expert_used(il),
+             LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+             hparams.expert_weights_scale,
+             (llama_expert_gating_func_type) hparams.expert_gating_func,
